@@ -26,8 +26,9 @@ def main(path):
         cap.release()
         return
 
-    # Hasta 60 muestras por clip; detección sobre una imagen de 320 px.
-    step = max(1, int(math.ceil(duration / 60.0)))
+    # Hasta 24 muestras por clip; detección sobre una imagen de 320 px.
+    # Esto reduce el tiempo de CPU en el plan gratuito sin perder la cobertura temporal.
+    step = max(1, int(math.ceil(duration / 24.0)))
     sample_times = list(range(0, max(1, int(duration)), step))
     centers = []
     previous_x = None

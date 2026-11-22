@@ -1292,7 +1292,7 @@ def build_face_crop_filter(source_path):
         tracker = Path(__file__).with_name("face_tracker.py")
         result = subprocess.run(
             [sys.executable, str(tracker), str(source_path)],
-            capture_output=True, text=True, timeout=50
+            capture_output=True, text=True, timeout=35
         )
         if result.returncode != 0 or not result.stdout.strip():
             return ""
@@ -1396,89 +1396,6 @@ def remember_seen_range(source_key, start, end):
         temp.write_text(json.dumps(entries), encoding="utf-8")
         temp.replace(path)
 
-
-
-def review_clip_with_gemini(video_path, duration):
-    """Optional, lightweight visual review. Never blocks clip delivery."""
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
-        return None
-
-    model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", model):
-        model = "gemini-3.5-flash-lite"
-
-    frames = []
-    try:
-        for fraction in (0.25, 0.75):
-            timestamp = max(0.1, min(float(duration) * fraction, max(0.1, float(duration) - 0.1)))
-            frame = subprocess.run(
-                [
-                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(timestamp),
-                    "-i", str(video_path), "-frames:v", "1", "-vf", "scale=512:-2",
-                    "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"
-                ],
-                capture_output=True, check=True, timeout=8
-            ).stdout
-            if not frame or len(frame) > 600 * 1024:
-                return None
-            frames.append(frame)
-
-        parts = [{
-            "text": (
-                "Evalúa el potencial VISUAL de este clip corto para redes sociales. "
-                "Observa si la acción es clara, si las personas importantes quedan visibles, "
-                "si hay reacción o emoción y si el encuadre vertical conserva el contexto. "
-                "No inventes lo que ocurre entre fotogramas. Devuelve SOLO JSON válido con "
-                "score (entero 1-100) y reason (máximo 18 palabras, español). "
-                "No evalúes ni generes texto en pantalla."
-            )
-        }]
-        for frame in frames:
-            parts.append({
-                "inline_data": {
-                    "mime_type": "image/jpeg",
-                    "data": base64.b64encode(frame).decode("ascii")
-                }
-            })
-        payload = json.dumps({
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 120,
-                "responseMimeType": "application/json"
-            }
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent" % model,
-            data=payload,
-            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-            method="POST"
-        )
-        with urllib.request.urlopen(request, timeout=16) as response:
-            data = json.loads(response.read(256 * 1024).decode("utf-8"))
-        text_parts = [
-            part.get("text", "")
-            for candidate in data.get("candidates", [])
-            for part in (candidate.get("content") or {}).get("parts", [])
-            if part.get("text")
-        ]
-        parsed = json.loads("\n".join(text_parts))
-        score = max(1, min(100, int(parsed.get("score", 0))))
-        reason = re.sub(r"\s+", " ", str(parsed.get("reason", ""))).strip()[:180]
-        if not score or not reason:
-            return None
-        return {"score": score, "reason": reason}
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
-            urllib.error.URLError, urllib.error.HTTPError) as exc:
-        status = getattr(exc, "code", None)
-        print("CLIPS.ONTHE Gemini visual review skipped%s" % (
-            " (HTTP %s)" % status if status else ""
-        ), flush=True)
-        return None
-    except Exception as exc:
-        print("CLIPS.ONTHE Gemini visual review skipped: %s" % type(exc).__name__, flush=True)
-        return None
 
 
 def process_job(job_id, url, count, mode="balanced", follow_face=False):
@@ -1709,7 +1626,7 @@ def process_job(job_id, url, count, mode="balanced", follow_face=False):
                 "-movflags", "+faststart", str(output)
             ]
             try:
-                subprocess.run(ffmpeg_command, capture_output=True, check=True, timeout=180)
+                subprocess.run(ffmpeg_command, capture_output=True, check=True, timeout=420)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 # Si el seguimiento facial falla, conservar el encuadre completo.
                 if not face_crop_filter:
@@ -1717,7 +1634,7 @@ def process_job(job_id, url, count, mode="balanced", follow_face=False):
                 print("CLIPS.ONTHE face reframe failed for %s clip %d; retrying full frame" % (job_id, i), flush=True)
                 video_filter = full_frame_filter + "[v]"
                 ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1] = video_filter
-                subprocess.run(ffmpeg_command, capture_output=True, check=True, timeout=180)
+                subprocess.run(ffmpeg_command, capture_output=True, check=True, timeout=420)
 
             clip_item = {
                 "name": clip_range.get("title") or ("Clip %d" % i),
@@ -1727,18 +1644,6 @@ def process_job(job_id, url, count, mode="balanced", follow_face=False):
                 "start_time": float(clip_range["start_time"]),
                 "end_time": float(clip_range["end_time"])
             }
-            # Limit free-tier usage and added latency to two reviews per job.
-            if os.environ.get("GEMINI_API_KEY") and i <= 2:
-                with JOBS_LOCK:
-                    JOBS[job_id] = {
-                        "status": "processing",
-                        "message": "Revisión visual opcional de Gemini (%d/2)…" % i,
-                        "clips": list(clips), "progress_percent": 15 + int(80 * (i - 0.2) / total)
-                    }
-                review = review_clip_with_gemini(output, clip_item["duration"])
-                if review:
-                    clip_item["gemini_score"] = review["score"]
-                    clip_item["gemini_reason"] = review["reason"]
             clips.append(clip_item)
             remember_seen_range(source_key, clip_range["start_time"], clip_range["end_time"])
             with JOBS_LOCK:
